@@ -7,8 +7,9 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Query
 from pymongo import MongoClient
 from pyspark import SparkConf, SparkContext, StorageLevel
+from pyspark.sql import SparkSession
 
-from . import pipeline
+from . import indexer, pipeline
 
 MONGO_URI            = os.getenv("MONGO_URI", "mongodb://mongodb:27017")
 MONGO_DB             = os.getenv("MONGO_DB", "soccerway")
@@ -21,15 +22,17 @@ SPARK_MASTER         = os.getenv("SPARK_MASTER", "local[4]")
 TEAMS_FILE           = os.getenv("TEAMS_FILE", "/shared/teams.json")
 
 _sc: SparkContext = None
+_spark: SparkSession = None
 _alias_bc = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _sc, _alias_bc
+    global _sc, _alias_bc, _spark
     conf = SparkConf().setAppName("soccerway-analysis").setMaster(SPARK_MASTER)
     _sc = SparkContext(conf=conf)
     _sc.setLogLevel("ERROR")
+    _spark = SparkSession.builder.getOrCreate()
     with open(TEAMS_FILE, encoding="utf-8") as f:
         _alias_bc = _sc.broadcast(pipeline.build_alias_map(json.load(f)))
     yield
@@ -71,16 +74,7 @@ def read_benchmark():
             "t_rdd_load_seg": round(t_rdd, 4), "t_total_seg": round(t_read + t_rdd, 4)}
 
 
-@app.post("/analyze")
-def analyze(
-    sample_fraction: float = Query(default=None, gt=0.0, le=1.0),
-    partitions: int        = Query(default=None, ge=1, le=64),
-    seed: int              = Query(default=None),
-    persist: bool          = Query(default=True, description="Guardar resultados en MongoDB"),
-):
-    fraction = SAMPLE_FRACTION if sample_fraction is None else sample_fraction
-    n_parts  = SPARK_PARTITIONS if partitions is None else partitions
-    seed     = SAMPLE_SEED if seed is None else seed
+def run_pipeline(fraction, n_parts, seed):
     t_start  = time.perf_counter()
 
     docs, t_mongo_read = _read_mongo()
@@ -130,6 +124,21 @@ def analyze(
         "timings_queries_seg": timings,
     }
 
+    return resultados, meta
+
+
+@app.post("/analyze")
+def analyze(
+    sample_fraction: float = Query(default=None, gt=0.0, le=1.0),
+    partitions: int        = Query(default=None, ge=1, le=64),
+    seed: int              = Query(default=None),
+    persist: bool          = Query(default=True, description="Guardar resultados en MongoDB"),
+):
+    fraction = SAMPLE_FRACTION if sample_fraction is None else sample_fraction
+    n_parts  = SPARK_PARTITIONS if partitions is None else partitions
+    seed     = SAMPLE_SEED if seed is None else seed
+    resultados, meta = run_pipeline(fraction, n_parts, seed)
+
     if persist:
         client = MongoClient(MONGO_URI)
         try:
@@ -143,3 +152,15 @@ def analyze(
             client.close()
 
     return {**meta, "resultados": resultados}
+
+
+@app.post("/index")
+def index(only: str = Query(default=None, description="Consultas a indexar, por ejemplo q3,q7. Vacío = todas")):
+    solo = {x.strip().lower() for x in only.split(",")} if only else None
+    resultados, meta = run_pipeline(1.0, SPARK_PARTITIONS, SAMPLE_SEED)
+    try:
+        carga = indexer.cargar(_spark, resultados, solo)
+    except Exception as e:
+        raise HTTPException(502, f"Fallo al indexar en Elasticsearch: {e}")
+    return {"partidos_analizados": meta["partidos_analizados"],
+            "t_pipeline_seg": meta["tiempos_seg"]["t_total"], **carga}
