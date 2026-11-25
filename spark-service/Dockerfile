@@ -13,6 +13,8 @@ ENV PYTHONPATH=/app \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+ADD https://repo1.maven.org/maven2/org/elasticsearch/elasticsearch-spark-30_2.12/8.15.3/elasticsearch-spark-30_2.12-8.15.3.jar /usr/local/lib/python3.12/site-packages/pyspark/jars/
+
 COPY app ./app
 
 EXPOSE 8000
