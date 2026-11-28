@@ -89,7 +89,7 @@ INDICES = [
      "mapeo": {"doc_id": _kw(), "temporada": _kw(), "partidos": _int()}},
     {"clave": "q6", "indice": "t3_q6_partidos_mes", "consulta": "q6_partidos_por_periodo",
      "filas": _filas_q6_mes,
-     "mapeo": {"doc_id": _kw(), "mes": {"type": "date", "format": "yyyy-MM"}, "partidos": _int()}},
+     "mapeo": {"doc_id": _kw(), "mes": _kw(), "partidos": _int()}},
     {"clave": "q7", "indice": "t3_q7_rendimiento_ofensivo", "consulta": "q7_rendimiento_ofensivo",
      "filas": _filas_q7,
      "mapeo": {"doc_id": _kw(), "ranking": _int(), "equipo": _kw(), "GF": _int(), "PJ": _int(),
