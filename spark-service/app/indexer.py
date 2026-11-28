@@ -97,7 +97,7 @@ INDICES = [
     {"clave": "q8", "indice": "t3_q8_partidos_mas_goles", "consulta": "q8_partidos_mas_goles",
      "filas": _filas_q8,
      "mapeo": {"doc_id": _kw(), "ranking": _int(), "match_id": _kw(), "partido": _kw(),
-               "fecha": {"type": "date", "format": "yyyy-MM-dd"}, "temporada": _kw(),
+               "fecha": _kw(), "temporada": _kw(),
                "resultado": _kw(), "goles": _int()}},
 ]
 
