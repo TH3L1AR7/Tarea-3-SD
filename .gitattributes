@@ -1,0 +1,2 @@
+# Los exports de Kibana deben conservar LF (una línea JSON por objeto)
+*.ndjson text eol=lf
