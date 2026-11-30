@@ -51,7 +51,9 @@ def _filas_q6_temporada(r):
 
 
 def _filas_q6_mes(r):
-    return [{"doc_id": x["mes"], **x} for x in r["por_mes"]]
+    # `anio` es el año calendario del mes (dimensión derivada, no una consulta nueva).
+    # No equivale a la temporada: la temporada 2020 se jugó en parte durante 2021.
+    return [{"doc_id": x["mes"], "anio": x["mes"][:4], **x} for x in r["por_mes"]]
 
 
 def _filas_q7(r):
@@ -89,7 +91,7 @@ INDICES = [
      "mapeo": {"doc_id": _kw(), "temporada": _kw(), "partidos": _int()}},
     {"clave": "q6", "indice": "t3_q6_partidos_mes", "consulta": "q6_partidos_por_periodo",
      "filas": _filas_q6_mes,
-     "mapeo": {"doc_id": _kw(), "mes": _kw(), "partidos": _int()}},
+     "mapeo": {"doc_id": _kw(), "mes": _kw(), "anio": _kw(), "partidos": _int()}},
     {"clave": "q7", "indice": "t3_q7_rendimiento_ofensivo", "consulta": "q7_rendimiento_ofensivo",
      "filas": _filas_q7,
      "mapeo": {"doc_id": _kw(), "ranking": _int(), "equipo": _kw(), "GF": _int(), "PJ": _int(),
@@ -111,20 +113,40 @@ def _es(metodo, ruta, cuerpo=None):
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        if e.code == 404 and metodo == "DELETE":
-            return {}
+        if e.code == 404 and metodo in ("DELETE", "HEAD"):
+            return None
         raise RuntimeError(f"{metodo} {ruta} -> {e.code}: {e.read().decode('utf-8', 'replace')}")
 
 
-def _recrear(indice, mapeo):
-    _es("DELETE", f"/{indice}")
+def _crear(indice, mapeo):
     _es("PUT", f"/{indice}", {
         "settings": {"number_of_shards": 1, "number_of_replicas": 0},
         "mappings": {"properties": mapeo},
     })
 
 
-def cargar(spark, resultados, solo=None):
+def _recrear(indice, mapeo):
+    _es("DELETE", f"/{indice}")
+    _crear(indice, mapeo)
+
+
+def _contar(indice):
+    return _es("GET", f"/{indice}/_count")["count"]
+
+
+def cargar(spark, resultados, solo=None, recrear=True):
+    """Indexa los resultados de Spark en Elasticsearch.
+
+    Cada documento usa un `_id` determinista (`doc_id`: equipo, equipo|temporada, mes,
+    match_id, ...), así que volver a escribir el mismo resultado sobrescribe el documento
+    en vez de duplicarlo.
+
+    - recrear=True (por defecto): borra y vuelve a crear el índice con su mapeo. Cada
+      carga deja exactamente el resultado actual de Spark.
+    - recrear=False: conserva el índice y hace upsert por `_id`. Los documentos que ya
+      existían se sobrescriben (su `_version` sube) y los que ya no están en el resultado
+      de Spark se eliminan, de modo que el índice queda igual que con recrear=True.
+    """
     t_total = time.perf_counter()
     salida = []
     for e in INDICES:
@@ -132,7 +154,10 @@ def cargar(spark, resultados, solo=None):
             continue
         filas = e["filas"](resultados[e["consulta"]])
         t0 = time.perf_counter()
-        _recrear(e["indice"], e["mapeo"])
+        existe = _es("HEAD", f"/{e['indice']}") is not None
+        antes = _contar(e["indice"]) if existe else 0
+        if recrear or not existe:
+            _recrear(e["indice"], e["mapeo"])
         (spark.createDataFrame(filas).write
          .format("org.elasticsearch.spark.sql")
          .option("es.nodes", ES_HOST)
@@ -142,9 +167,18 @@ def cargar(spark, resultados, solo=None):
          .option("es.write.operation", "index")
          .mode("append")
          .save(e["indice"]))
+        obsoletos = 0
+        if not recrear and existe:
+            ids = [f["doc_id"] for f in filas]
+            r = _es("POST", f"/{e['indice']}/_delete_by_query?refresh=true",
+                    {"query": {"bool": {"must_not": {"ids": {"values": ids}}}}})
+            obsoletos = r.get("deleted", 0)
         _es("POST", f"/{e['indice']}/_refresh")
-        n = _es("GET", f"/{e['indice']}/_count")["count"]
-        salida.append({"indice": e["indice"], "documentos_esperados": len(filas),
-                       "documentos_en_es": n, "ok": n == len(filas),
+        n = _contar(e["indice"])
+        salida.append({"indice": e["indice"], "documentos_antes": antes,
+                       "documentos_esperados": len(filas), "documentos_en_es": n,
+                       "obsoletos_eliminados": obsoletos, "ok": n == len(filas),
                        "t_seg": round(time.perf_counter() - t0, 4)})
-    return {"indices": salida, "t_indexacion_seg": round(time.perf_counter() - t_total, 4)}
+    return {"modo": "recrear" if recrear else "upsert_por_id",
+            "todos_ok": all(x["ok"] for x in salida),
+            "indices": salida, "t_indexacion_seg": round(time.perf_counter() - t_total, 4)}

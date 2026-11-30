@@ -155,12 +155,17 @@ def analyze(
 
 
 @app.post("/index")
-def index(only: str = Query(default=None, description="Consultas a indexar, por ejemplo q3,q7. Vacío = todas")):
+def index(
+    only: str = Query(default=None, description="Consultas a indexar, por ejemplo q3,q7. Vacío = todas"),
+    recrear: bool = Query(default=True, description="True: borra y recrea cada índice. "
+                          "False: conserva el índice y hace upsert por _id (sin duplicados)"),
+):
     solo = {x.strip().lower() for x in only.split(",")} if only else None
     resultados, meta = run_pipeline(1.0, SPARK_PARTITIONS, SAMPLE_SEED)
     try:
-        carga = indexer.cargar(_spark, resultados, solo)
+        carga = indexer.cargar(_spark, resultados, solo, recrear)
     except Exception as e:
         raise HTTPException(502, f"Fallo al indexar en Elasticsearch: {e}")
     return {"partidos_analizados": meta["partidos_analizados"],
-            "t_pipeline_seg": meta["tiempos_seg"]["t_total"], **carga}
+            "t_pipeline_seg": meta["tiempos_seg"]["t_total"],
+            "t_consultas_spark_seg": meta["tiempos_seg"]["t_queries_total"], **carga}
